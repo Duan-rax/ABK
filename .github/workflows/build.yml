@@ -4335,6 +4335,26 @@ jobs:
               if re.search(r'^[ \t]*"protected_exports_list"\s*:', text, re.M):
                   raise SystemExit("BUILD.bazel: protected_exports_list 形式无法安全移除")
 
+              pmn_multi = re.compile(
+                  r'^[ \t]*(?:"protected_module_names_list"\s*:|protected_module_names_list\s*=)\s*select\(\{.*?\}\),?[ \t]*\n?',
+                  re.M | re.S,
+              )
+              pmn_single = re.compile(
+                  r'^[ \t]*(?:"protected_module_names_list"\s*:|protected_module_names_list\s*=)[^\n]*\n?',
+                  re.M,
+              )
+              text, count = pmn_multi.subn("", text)
+              if count:
+                  removed.append("protected_module_names_list(select)")
+              if pmn_single.search(text):
+                  if re.search(r'^[ \t]*(?:"protected_module_names_list"\s*:|protected_module_names_list\s*=)[^\n]*select\(', text, re.M):
+                      raise SystemExit("BUILD.bazel: protected_module_names_list 多行形式无法安全移除")
+                  text, count = pmn_single.subn("", text)
+                  if count:
+                      removed.append("protected_module_names_list")
+              if re.search(r'^[ \t]*(?:"protected_module_names_list"\s*:|protected_module_names_list\s*=)', text, re.M):
+                  raise SystemExit("BUILD.bazel: protected_module_names_list 形式无法安全移除")
+
               if removed:
                   path.write_text(text, encoding="utf-8")
               print("BUILD.bazel 属性清理:", ", ".join(removed) if removed else "无需修改")
@@ -5152,6 +5172,15 @@ jobs:
 
           def ensure_official_sucompat_execveat_compat(ksu_dir):
               changed = False
+              open_c = Path("common/fs/open.c")
+              faccessat_uses_filename = open_c.exists() and (
+                  "ksu_handle_faccessat(int *dfd, struct filename **filename" in open_c.read_text()
+              )
+              faccessat_decl = (
+                  "int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);"
+                  if faccessat_uses_filename
+                  else "int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);"
+              )
 
               header = ksu_dir / "feature/sucompat.h"
               desired_header = dedent("""\
@@ -5170,7 +5199,7 @@ jobs:
               void ksu_sucompat_exit(void);
 
               // Handler functions exported for hook_manager / SUSFS execveat path
-              int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);
+              __FACCESSAT_DECL__
               #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
               int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
               #else
@@ -5187,7 +5216,7 @@ jobs:
               long ksu_handle_execve_sucompat(const char __user **filename_user, int orig_nr, const struct pt_regs *regs);
 
               #endif
-              """)
+              """).replace("__FACCESSAT_DECL__", faccessat_decl)
               if header.exists():
                   header_text = header.read_text()
                   if header_text != desired_header:
@@ -5252,21 +5281,21 @@ jobs:
                   .set_handler = su_compat_feature_set,
               };
 
-              static void __user *userspace_stack_buffer(const void *d, size_t len)
+              static __maybe_unused void __user *userspace_stack_buffer(const void *d, size_t len)
               {
                   char __user *p = (void __user *)current_user_stack_pointer() - len;
 
                   return copy_to_user(p, d, len) ? NULL : p;
               }
 
-              static char __user *sh_user_path(void)
+              static __maybe_unused char __user *sh_user_path(void)
               {
                   static const char sh_path_local[] = "/system/bin/sh";
 
                   return userspace_stack_buffer(sh_path_local, sizeof(sh_path_local));
               }
 
-              static char __user *ksud_user_path(void)
+              static __maybe_unused char __user *ksud_user_path(void)
               {
                   static const char ksud_path_local[] = KSUD_PATH;
 
@@ -5416,24 +5445,7 @@ jobs:
                   return ksu_handle_execveat_sucompat(fd, filename_ptr, argv, envp, flags);
               }
 
-              int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
-                                       int *__unused_flags)
-              {
-                  char path[sizeof(su_path) + 1] = {0};
-
-                  strncpy_from_user(path, *filename_user, sizeof(path));
-
-                  if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
-                      if (current_chrooted()) {
-                          pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\\n");
-                          return 0;
-                      }
-                      pr_info("ksu_handle_faccessat: su->sh!\\n");
-                      *filename_user = sh_user_path();
-                  }
-
-                  return 0;
-              }
+              __FACCESSAT_IMPL__
 
               #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
               int ksu_handle_stat(int *dfd, struct filename **filename, int *flags)
@@ -5485,7 +5497,47 @@ jobs:
               }
 
               // sucompat: permitted process can execute 'su' to gain root access.
-              """)
+              """).replace(
+                  "__FACCESSAT_IMPL__",
+                  dedent("""\
+                  int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode,
+                                           int *__unused_flags)
+                  {
+                      if (unlikely(IS_ERR(*filename) || (*filename)->name == NULL))
+                          return 0;
+
+                      if (likely(memcmp((*filename)->name, su_path, sizeof(su_path))))
+                          return 0;
+
+                      if (current_chrooted()) {
+                          pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\\n");
+                          return 0;
+                      }
+                      pr_info("ksu_handle_faccessat: su->sh!\\n");
+                      memcpy((void *)((*filename)->name), sh_path, sizeof(sh_path));
+                      return 0;
+                  }""").strip()
+                  if faccessat_uses_filename
+                  else dedent("""\
+                  int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
+                                           int *__unused_flags)
+                  {
+                      char path[sizeof(su_path) + 1] = {0};
+
+                      strncpy_from_user(path, *filename_user, sizeof(path));
+
+                      if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+                          if (current_chrooted()) {
+                              pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\\n");
+                              return 0;
+                          }
+                          pr_info("ksu_handle_faccessat: su->sh!\\n");
+                          *filename_user = sh_user_path();
+                      }
+
+                      return 0;
+                  }""").strip(),
+              )
 
               # ABK: 新版 susfs4ksu 的 10_enable_susfs_for_ksu.patch 会把
               # struct user_arg_ptr 与 static inline get_user_arg_ptr 注入
