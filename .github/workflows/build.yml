@@ -5759,6 +5759,11 @@ jobs:
               return True
 
           def ensure_official_symbol_resolver_exports(ksu_dir):
+              kbuild = ksu_dir / "Kbuild"
+              if (ksu_dir / "infra/symbol_resolver.c").exists() and kbuild.exists() and re.search(r"(?m)^\s*[^#\n]*infra/symbol_resolver\.o\b", kbuild.read_text()):
+                  print(f"跳过 {ksu_dir / 'hook/lsm_hook.c'} 符号补齐：infra/symbol_resolver.o 已在 Kbuild 中提供")
+                  return False
+
               path = ksu_dir / "hook/lsm_hook.c"
               if not path.exists():
                   raise SystemExit(f"未找到 {path}，无法补齐 Official SUSFS hook 符号")

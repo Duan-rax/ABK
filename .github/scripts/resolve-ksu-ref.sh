@@ -6,9 +6,8 @@ KSU_BUILD_MANAGER_WORKFLOW="build-manager.yml"
 KSU_RELEASE_WORKFLOW="release.yml"
 
 ksu_github_api_curl() {
-  local repo="${KSU_API_REPO:-}"
   local auth=()
-  if [ -n "${GITHUB_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ "$repo" = "$GITHUB_REPOSITORY" ]; then
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
     auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
   fi
   curl -fsSL "${auth[@]}" -H "Accept: application/vnd.github+json" "$@"
